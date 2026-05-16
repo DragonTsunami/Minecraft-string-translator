@@ -107,6 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
                               help="输出格式: json 或 yml (default: json)")
     gen_lang_cmd.add_argument("--mod-id", default=None,
                               help="手动指定 Mod ID（跳过自动检测）")
+    gen_lang_cmd.add_argument("--patch-jar", default=None, metavar="PATH",
+                              help="同时输出 patched JAR（literal→translatable）")
+    gen_lang_cmd.add_argument("--method-literal", default=None,
+                              help="手动指定 literal 方法名（默认自动检测 method_43470/literal）")
+    gen_lang_cmd.add_argument("--method-translatable", default=None,
+                              help="手动指定 translatable 方法名（默认自动检测 method_43471/translatable）")
     add_common_args(gen_lang_cmd)
 
     return parser
@@ -396,7 +402,8 @@ def _handle_gen_lang(args):
     # 2. 创建文本级翻译函数
     text_translate_fn, _ = _make_text_translate_fn(args)
 
-    # 3. 生成语言文件
+    # 3. 生成语言文件（可选 patching）
+    patch_jar_path = Path(args.patch_jar) if args.patch_jar else None
     result = generate_lang_files(
         jar_path=jar_path,
         output_base=output_base,
@@ -404,13 +411,17 @@ def _handle_gen_lang(args):
         translate_fn=text_translate_fn,
         file_format=args.format,
         min_length=args.min_length,
+        patch_jar_path=patch_jar_path,
+        literal_name=args.method_literal,
+        translatable_name=args.method_translatable,
     )
 
     # 4. 输出结果
-    format_label = f".{args.format}" if args.format != "yaml" else ".yml"
     print(f"[OK] 模式: {result.mode}")
     print(f"[OK] 翻译了 {result.input_count} 条字符串")
     print(f"[OK] 输出: {result.output_file}")
+    if result.patched_jar:
+        print(f"[OK] Patched JAR: {result.patched_jar}")
 
 
 if __name__ == '__main__':

@@ -151,3 +151,40 @@ def read_file_from_jar(jar_path: Path, internal_path: str) -> bytes | None:
             return zf.read(internal_path)
         except KeyError:
             return None
+
+
+def extract_strings_with_indices_from_jar(
+    jar_path: Path, min_length: int = 4
+) -> dict[str, dict[int, str]]:
+    """从 JAR 中提取可翻译字符串，保留其 CONSTANT_Utf8 索引。
+
+    用于 class patching：需要知道每个字符串在常量池中的确切位置。
+
+    Args:
+        jar_path: JAR 文件路径
+        min_length: 最小字符串长度过滤
+
+    Returns:
+        {class_filename: {utf8_cp_index: english_text}}
+    """
+    from .classfile.parser import ClassFileParser
+    from .classfile.constant_pool import ConstantPoolTranslator
+
+    parser = ClassFileParser()
+    result: dict[str, dict[int, str]] = {}
+
+    with zipfile.ZipFile(jar_path, 'r') as zf:
+        for entry in zf.infolist():
+            if entry.is_dir() or not entry.filename.endswith('.class'):
+                continue
+            try:
+                data = zf.read(entry.filename)
+                cf = parser.parse(data)
+                cpt = ConstantPoolTranslator(cf.constant_pool, lambda x: x)
+                translatable = cpt.find_translatable(min_length=min_length)
+                if translatable:
+                    result[entry.filename] = translatable
+            except Exception:
+                continue
+
+    return result
