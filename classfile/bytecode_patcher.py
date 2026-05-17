@@ -167,6 +167,31 @@ class BytecodePatcher:
 
         return len(translations)
 
+    def patch_strings_directly(
+        self,
+        translations: dict[int, str],
+    ) -> int:
+        """直接替换 literal() 中的字符串内容（不改变方法名）
+
+        用于服务端模组：将 English 文本直接替换为中文，
+        literal() 仍是 literal()，无需客户端 lang 文件。
+
+        Args:
+            translations: {utf8_cp_index: chinese_text}
+
+        Returns:
+            修改的字符串数量
+        """
+        if not translations:
+            return 0
+
+        for utf8_idx, chinese_text in translations.items():
+            entry = self.cf.constant_pool.entries[utf8_idx - 1]
+            if isinstance(entry, Utf8Entry):
+                entry.data = chinese_text.encode('utf-8')
+
+        return len(translations)
+
     def _resolve_string_utf8(self, string_cp_index: int) -> int | None:
         """从 CONSTANT_String 索引追溯到 CONSTANT_Utf8 索引"""
         entry = self.cf.constant_pool.entries[string_cp_index - 1]

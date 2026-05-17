@@ -40,6 +40,7 @@ def generate_lang_files(
     literal_name: str | None = None,
     translatable_name: str | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    direct: bool = False,
 ) -> LangResult:
     """生成语言文件的主编排函数
 
@@ -50,15 +51,33 @@ def generate_lang_files(
         translate_fn: 翻译函数 (list[str] -> list[str])
         file_format: 输出格式 "json" | "yml"
         min_length: 最短可翻译字符串
-        patch_jar_path: 如果指定，输出一个 patched JAR（literal→translatable）
+        patch_jar_path: 如果指定，输出一个 patched JAR
         literal_name: 自动检测的 literal 方法名覆盖
         translatable_name: 自动检测的 translatable 方法名覆盖
+        direct: True=直接替换中文到 literal()（服务端模组），False=转换 translatable+lang key
     """
     output_dir = output_base / mod_info.mod_id
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if mod_info.has_en_us and mod_info.en_us_path:
-        # Case A: 翻译已有 en_us.json
+    # 混合模式: --patch-jar + 有 en_us.json → 合并两种来源
+    if patch_jar_path and mod_info.has_en_us and mod_info.en_us_path:
+        count, output_file, patched_jar = _generate_hybrid_with_patch(
+            jar_path, mod_info.en_us_path,
+            output_dir, patch_jar_path,
+            translate_fn, file_format, min_length,
+            literal_name, translatable_name,
+            progress_callback, direct
+        )
+        return LangResult(
+            mode="hybrid_patched",
+            input_count=count,
+            output_dir=output_dir,
+            output_file=output_file,
+            patched_jar=patched_jar,
+        )
+
+    if mod_info.has_en_us and mod_info.en_us_path and not patch_jar_path:
+        # Case A: 翻译已有 en_us.json（不修补）
         count, output_file = _generate_from_en_us(
             jar_path, mod_info.en_us_path,
             output_dir, translate_fn, file_format, progress_callback
@@ -74,7 +93,7 @@ def generate_lang_files(
             jar_path, output_dir, patch_jar_path,
             translate_fn, file_format, min_length,
             literal_name, translatable_name,
-            progress_callback
+            progress_callback, direct
         )
         return LangResult(
             mode="from_classfiles_patched",
@@ -163,8 +182,13 @@ def _generate_from_classfiles_with_patch(
     literal_name: str | None = None,
     translatable_name: str | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    direct: bool = False,
 ) -> tuple[int, Path, Path]:
-    """提取字符串 → 生成键 → 翻译 → 修补 class → 输出 patched JAR + lang 文件"""
+    """提取字符串 → 生成键 → 翻译 → 修补 class → 输出 patched JAR + lang 文件
+
+    direct=True: 直接将中文文本写入 literal()（服务端模组，无需客户端 lang 文件）
+    direct=False: 转换 literal→translatable+lang key（客户端模组，需要 lang 文件）
+    """
     from .strings import is_translatable
     from .classfile.parser import ClassFileParser
     from .classfile.writer import ClassFileWriter
@@ -206,49 +230,241 @@ def _generate_from_classfiles_with_patch(
 
     # 先读取所有条目到内存
     with zipfile.ZipFile(jar_path, 'r') as zin:
-        payload: list[tuple[zipfile.ZipInfo, bytes | None]] = []
+        payload: list[tuple[str, bytes | None]] = []
         for entry in zin.infolist():
             if entry.is_dir():
-                payload.append((entry, None))
+                payload.append((entry.filename, None))
             elif entry.filename.endswith('.class') and entry.filename in class_indices:
                 raw = zin.read(entry.filename)
                 try:
                     cf = parser.parse(raw)
                     patcher = BytecodePatcher(cf)
 
-                    # 构建这个 class 的 translations: {utf8_index: lang_key}
-                    class_translations: dict[int, str] = {}
-                    for utf8_idx, eng_text in class_indices[entry.filename].items():
-                        if eng_text in text_to_key:
-                            class_translations[utf8_idx] = text_to_key[eng_text]
-
-                    if class_translations:
-                        n = patcher.patch_to_translatable(
-                            class_translations, literal_name, translatable_name
-                        )
-                        total_patched += n
-                        patched_count += 1
+                    if direct:
+                        # 直接翻译模式：翻译 ALL 可翻译字符串（不限于 literal()）
+                        class_direct: dict[int, str] = {}
+                        for utf8_idx, eng_text in class_indices[entry.filename].items():
+                            if eng_text in text_to_key:
+                                chinese = translations.get(text_to_key[eng_text])
+                                if chinese:
+                                    class_direct[utf8_idx] = chinese
+                        if class_direct:
+                            n = patcher.patch_strings_directly(class_direct)
+                            total_patched += n
+                            patched_count += 1
+                    else:
+                        # translatable 模式：只修补 literal() 调用中的字符串
+                        literal_calls = patcher.find_literal_calls()
+                        class_translations: dict[int, str] = {}
+                        for utf8_idx, eng_text in class_indices[entry.filename].items():
+                            if utf8_idx in literal_calls and eng_text in text_to_key:
+                                class_translations[utf8_idx] = text_to_key[eng_text]
+                        if class_translations:
+                            n = patcher.patch_to_translatable(
+                                class_translations, literal_name, translatable_name
+                            )
+                            total_patched += n
+                            patched_count += 1
 
                     data = writer.write(cf)
                 except Exception as e:
                     print(f"  警告: 修补失败 {entry.filename}: {e}")
                     data = raw
-                payload.append((entry, data))
+                payload.append((entry.filename, data))
             else:
-                payload.append((entry, zin.read(entry.filename)))
+                payload.append((entry.filename, zin.read(entry.filename)))
 
-    # 写 patched JAR
+    # 将 lang 文件打入 patched JAR（translatable 模式需要，direct 模式不需要）
+    if not direct:
+        payload.append((f"assets/{output_dir.name}/lang/en_us.json",
+                        json.dumps(keys_map, ensure_ascii=False, indent=2).encode('utf-8')))
+        payload.append((f"assets/{output_dir.name}/lang/zh_cn.json",
+                        json.dumps(translations, ensure_ascii=False, indent=2).encode('utf-8')))
+
+    # 写 patched JAR（移除无效签名文件）
+    _SIG_EXTS = {'SF', 'DSA', 'RSA', 'EC'}
     patch_jar_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(patch_jar_path, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
-        for entry, data in payload:
+        for filename, data in payload:
             if data is None:
-                zout.writestr(entry, b'')
-            else:
-                zout.writestr(entry, data)
+                continue
+            if filename.startswith('META-INF/'):
+                ext = filename.rsplit('.', 1)[-1].upper()
+                if ext in _SIG_EXTS:
+                    continue
+            zout.writestr(filename, data)
 
     print(f"  [PATCH] 修补了 {total_patched} 处 literal() 调用 ({patched_count} 个 class)")
 
     return len(translations), output_file, patch_jar_path
+
+
+# ==================== 混合模式: en_us.json + class 提取 + Patch ====================
+
+def _generate_hybrid_with_patch(
+    jar_path: Path,
+    en_us_path: str,
+    output_dir: Path,
+    patch_jar_path: Path,
+    translate_fn: Callable[[list[str]], list[str]],
+    file_format: str,
+    min_length: int = 4,
+    literal_name: str | None = None,
+    translatable_name: str | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
+    direct: bool = False,
+) -> tuple[int, Path, Path]:
+    """混合模式：翻译已有 en_us.json + 提取 class 硬编码字符串 + 修补 JAR
+
+    direct=True: class 文件直接替换中文，en_us.json 保持原样
+    direct=False: 转换 literal→translatable+lang key，嵌入 lang 文件到 JAR
+    """
+    from .classfile.parser import ClassFileParser
+    from .classfile.writer import ClassFileWriter
+    from .classfile.bytecode_patcher import BytecodePatcher
+
+    # 1. 读取 en_us.json
+    en_us = load_en_us_from_jar(jar_path, en_us_path)
+    en_us_keys = list(en_us.keys())
+    en_us_values = [en_us[k] for k in en_us_keys]
+
+    # 2. 构建 en_us 反向映射: english_text -> lang_key（用于 class 字符串去重）
+    en_us_text_to_key: dict[str, str] = {}
+    for key, value in en_us.items():
+        en_us_text_to_key[value] = key
+
+    # 3. 提取 class 硬编码字符串（带 Utf8 索引）
+    extracted = extract_strings_with_indices_from_jar(jar_path, min_length=min_length)
+
+    # 4. 为 class 字符串生成键，避免与 en_us 键冲突
+    class_keys_map = _generate_keys_from_indices(extracted) if extracted else {}
+
+    # 为每个 class 字符串分配最终 lang key
+    text_to_lang_key: dict[str, str] = {}  # english_text -> final_lang_key
+    new_class_texts: list[str] = []  # 不在 en_us.json 中的 class 文本
+    new_class_keys: list[str] = []   # 对应的 lang key
+
+    used_keys: set[str] = set(en_us.keys())
+
+    for auto_key, english_text in class_keys_map.items():
+        if english_text in text_to_lang_key:
+            continue  # 已分配过
+        if english_text in en_us_text_to_key:
+            text_to_lang_key[english_text] = en_us_text_to_key[english_text]
+        else:
+            # 确保 key 不冲突
+            final_key = auto_key
+            counter = 1
+            while final_key in used_keys:
+                final_key = f"{auto_key}_{counter}"
+                counter += 1
+            used_keys.add(final_key)
+            text_to_lang_key[english_text] = final_key
+            new_class_texts.append(english_text)
+            new_class_keys.append(final_key)
+
+    # 5. 批量翻译
+    all_source = en_us_values + new_class_texts
+    all_translated = translate_fn(all_source) if all_source else []
+
+    translated_en = all_translated[:len(en_us_values)]
+    translated_class = all_translated[len(en_us_values):]
+
+    # 6. 构建最终 lang 文件
+    result: dict[str, str] = {}
+    for key, trans in zip(en_us_keys, translated_en):
+        result[key] = trans
+    for key, trans in zip(new_class_keys, translated_class):
+        result[key] = trans
+
+    # 7. 写 lang 文件
+    output_file = _write_lang_file(output_dir, file_format, result)
+
+    # 8. 修补 class 文件
+    parser = ClassFileParser()
+    writer = ClassFileWriter()
+    total_patched = 0
+    patched_count = 0
+
+    with zipfile.ZipFile(jar_path, 'r') as zin:
+        payload: list[tuple[str, bytes | None]] = []
+        for entry in zin.infolist():
+            if entry.is_dir():
+                payload.append((entry, None))
+            elif entry.filename == en_us_path:
+                if not direct:
+                    continue  # translatable 模式：跳过原 en_us.json，稍后写入更新版
+                payload.append((entry.filename, zin.read(entry.filename)))
+            elif entry.filename.endswith('.class') and entry.filename in extracted:
+                raw = zin.read(entry.filename)
+                try:
+                    cf = parser.parse(raw)
+                    bytecode_patcher = BytecodePatcher(cf)
+
+                    if direct:
+                        # 直接翻译模式：翻译 ALL 可翻译字符串（不限于 literal()）
+                        class_direct: dict[int, str] = {}
+                        for utf8_idx, eng_text in extracted[entry.filename].items():
+                            if eng_text in text_to_lang_key:
+                                chinese = result.get(text_to_lang_key[eng_text])
+                                if chinese:
+                                    class_direct[utf8_idx] = chinese
+                        if class_direct:
+                            n = bytecode_patcher.patch_strings_directly(class_direct)
+                            total_patched += n
+                            patched_count += 1
+                    else:
+                        # translatable 模式：只修补 literal() 调用中的字符串
+                        literal_calls = bytecode_patcher.find_literal_calls()
+                        class_translations: dict[int, str] = {}
+                        for utf8_idx, eng_text in extracted[entry.filename].items():
+                            if utf8_idx in literal_calls and eng_text in text_to_lang_key:
+                                class_translations[utf8_idx] = text_to_lang_key[eng_text]
+                        if class_translations:
+                            n = bytecode_patcher.patch_to_translatable(
+                                class_translations, literal_name, translatable_name
+                            )
+                            total_patched += n
+                            patched_count += 1
+
+                    data = writer.write(cf)
+                except Exception as e:
+                    print(f"  警告: 修补失败 {entry.filename}: {e}")
+                    data = raw
+                payload.append((entry.filename, data))
+            else:
+                payload.append((entry.filename, zin.read(entry.filename)))
+
+    # 将 lang 文件打入 patched JAR（translatable 模式需要，direct 模式不需要）
+    if not direct:
+        en_us_updated = dict(en_us)
+        for key, eng_text in zip(new_class_keys, new_class_texts):
+            if key not in en_us_updated:
+                en_us_updated[key] = eng_text
+        payload.append((f"assets/{output_dir.name}/lang/en_us.json",
+                        json.dumps(en_us_updated, ensure_ascii=False, indent=2).encode('utf-8')))
+        payload.append((f"assets/{output_dir.name}/lang/zh_cn.json",
+                        json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8')))
+
+    # 写 patched JAR（移除无效签名文件）
+    _SIG_EXTS = {'SF', 'DSA', 'RSA', 'EC'}
+    patch_jar_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(patch_jar_path, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
+        for filename, data in payload:
+            if data is None:
+                continue
+            if filename.startswith('META-INF/'):
+                ext = filename.rsplit('.', 1)[-1].upper()
+                if ext in _SIG_EXTS:
+                    continue
+            zout.writestr(filename, data)
+
+    print(f"  [HYBRID] en_us 键: {len(en_us_keys)}, "
+          f"class 字符串: {len(new_class_texts)}, "
+          f"复用已有键: {sum(1 for t in class_keys_map.values() if t in en_us_text_to_key)}")
+    print(f"  [PATCH] 修补了 {total_patched} 处 literal() 调用 ({patched_count} 个 class)")
+
+    return len(result), output_file, patch_jar_path
 
 
 def _generate_keys_from_indices(

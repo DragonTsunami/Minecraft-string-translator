@@ -113,6 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
                               help="手动指定 literal 方法名（默认自动检测 method_43470/literal）")
     gen_lang_cmd.add_argument("--method-translatable", default=None,
                               help="手动指定 translatable 方法名（默认自动检测 method_43471/translatable）")
+    gen_lang_cmd.add_argument("--direct", action="store_true",
+                              help="直接翻译模式：中文文本直接写入 literal()（服务端模组，无需客户端 lang 文件）")
     add_common_args(gen_lang_cmd)
 
     return parser
@@ -414,6 +416,7 @@ def _handle_gen_lang(args):
         patch_jar_path=patch_jar_path,
         literal_name=args.method_literal,
         translatable_name=args.method_translatable,
+        direct=args.direct,
     )
 
     # 4. 输出结果
